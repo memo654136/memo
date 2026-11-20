@@ -1,3 +1,4 @@
+
 name: win 11 + tailscale + Download.bat script
 
 on:
@@ -9,140 +10,312 @@ jobs:
     timeout-minutes: 350
 
     steps:
+
+      # ==========================================
+      # 1. Configure Core RDP Settings
+      # ==========================================
       - name: Configure Core RDP Settings
+        shell: pwsh
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+
+          Write-Host "Configuring Windows RDP..."
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
             -Name "fDenyTSConnections" -Value 0 -Force
 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "UserAuthentication" -Value 0 -Force
+          # Enable Network Level Authentication
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "SecurityLayer" -Value 0 -Force
+          # Use TLS security layer
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 2 -Force
 
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          # Configure firewall for Tailscale addresses only
+          Remove-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue
 
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any
 
           Restart-Service -Name TermService -Force
 
-      - name: Create RDP User with Fixed Password
+          Write-Host "RDP configuration completed."
+
+      # ==========================================
+      # 2. Create RDP User
+      # ==========================================
+      - name: Create RDP User with Secure Password
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $password = "01099975155A!"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "RDP_PASSWORD secret is missing."
+          }
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
 
           if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+
+              New-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -AccountNeverExpires
+
           }
           else {
-              Set-LocalUser -Name "RDP" -Password $securePass
+
+              Set-LocalUser `
+                -Name "RDP" `
+                -Password $securePass
+
           }
 
+          # Add RDP user to required groups
           foreach ($group in @("Administrators", "Remote Desktop Users")) {
-              $members = Get-LocalGroupMember -Group $group
-              if ($members.Name -notcontains "$env:COMPUTERNAME\RDP") {
-                  Add-LocalGroupMember -Group $group -Member "RDP"
+
+              $members = Get-LocalGroupMember -Group $group |
+                  Select-Object -ExpandProperty Name
+
+              if ($members -notcontains "$env:COMPUTERNAME\RDP") {
+
+                  Add-LocalGroupMember `
+                    -Group $group `
+                    -Member "RDP"
+
               }
           }
 
           if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "RDP user creation failed"
-              exit 1
+              throw "RDP user creation failed."
           }
 
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+          Write-Host "RDP user created successfully."
 
+      # ==========================================
+      # 3. Install Tailscale
+      # ==========================================
       - name: Install Tailscale
+        shell: pwsh
         run: |
+
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+
           $installerPath = "$env:TEMP\tailscale.msi"
 
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Write-Host "Downloading Tailscale..."
 
-          Start-Process msiexec.exe -ArgumentList "/i", ""$installerPath"", "/quiet", "/norestart" -Wait
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
+
+          if (-not (Test-Path $installerPath)) {
+              throw "Tailscale installer download failed."
+          }
+
+          Write-Host "Installing Tailscale..."
+
+          $process = Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList "/i `"$installerPath`" /quiet /norestart" `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed. Exit code: $($process.ExitCode)"
+          }
 
           Remove-Item $installerPath -Force
 
+          $tailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tailscaleExe)) {
+              throw "Tailscale executable was not found."
+          }
+
+          Write-Host "Tailscale installed successfully."
+
+      # ==========================================
+      # 4. Establish Tailscale Connection
+      # ==========================================
       - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
-            --authkey=${{ secrets.TAILSCALE_AUTHKEY }} `
-            --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+              throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+          $tailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          Start-Service -Name Tailscale -ErrorAction Stop
+
+          Write-Host "Connecting to Tailscale..."
+
+          & $tailscaleExe up `
+            "--authkey=$env:TS_AUTHKEY" `
+            "--hostname=gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
 
           $tsIP = $null
           $retries = 0
 
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
+          while (-not $tsIP -and $retries -lt 12) {
+
+              $result = & $tailscaleExe ip -4 2>$null
+
+              if ($result) {
+                  $tsIP = ($result | Select-Object -First 1).Trim()
+              }
+
+              if (-not $tsIP) {
+                  Write-Host "Waiting for Tailscale IP..."
+                  Start-Sleep -Seconds 5
+              }
+
               $retries++
+
           }
 
           if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+              throw "Tailscale IP was not assigned."
           }
 
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
+          Write-Host "Tailscale connected successfully."
+          Write-Host "Tailscale IP: $tsIP"
+
+      # ==========================================
+      # 5. Verify RDP Accessibility
+      # ==========================================
       - name: Verify RDP Accessibility
+        shell: pwsh
         run: |
+
+          Write-Host "Checking RDP connectivity..."
+
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
 
           $testResult = Test-NetConnection `
-            -ComputerName $env:TAILSCALE_IP -Port 3389
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389 `
+            -WarningAction SilentlyContinue
 
           if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
+
+              throw "TCP connection to RDP port 3389 failed."
+
           }
 
-          Write-Host "TCP connectivity successful!"
+          Write-Host "RDP TCP connectivity successful!"
 
+      # ==========================================
+      # 6. Maintain Connection + Watch RDP User
+      # ==========================================
       - name: Maintain Connection + Watch RDP User
+        shell: pwsh
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
+
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "          RDP ACCESS"
+          Write-Host "======================================"
+
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
+
+          Write-Host "Password: Use your RDP_PASSWORD secret"
+
+          Write-Host "======================================"
+          Write-Host ""
 
           $rdpProfile = "C:\Users\RDP"
+
           $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
 
           $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+
           $downloadPath = "$startupPath\Downloads.bat"
 
-          while ($true) {
-              if (Test-Path $rdpProfile) {
-                  try {
-                      if (-not (Test-Path $startupPath)) {
-                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                      }
+          # Wait for RDP profile
+          while (-not (Test-Path $rdpProfile)) {
 
-                      Invoke-WebRequest -Uri $downloadUrl `
-                        -OutFile $downloadPath -UseBasicParsing
+              Write-Host "[$(Get-Date)] Waiting for RDP profile..."
 
-                      Write-Host "Downloads.bat copied successfully"
+              Start-Sleep -Seconds 30
 
-                      cmd /c $downloadPath
-
-                      Write-Host "Downloads.bat executed successfully"
-                      break
-                  }
-                  catch {
-                      Write-Host "Error: $($_.Exception.Message)"
-                      break
-                  }
-              }
-              else {
-                  Write-Host "[$(Get-Date)] Waiting for RDP profile..."
-                  Start-Sleep -Seconds 30
-              }
           }
 
+          # Download and execute Downloads.bat
+          try {
+
+              if (-not (Test-Path $startupPath)) {
+
+                  New-Item `
+                    -ItemType Directory `
+                    -Path $startupPath `
+                    -Force | Out-Null
+
+              }
+
+              Write-Host "Downloading Downloads.bat..."
+
+              Invoke-WebRequest `
+                -Uri $downloadUrl `
+                -OutFile $downloadPath `
+                -UseBasicParsing
+
+              if (-not (Test-Path $downloadPath)) {
+                  throw "Downloads.bat download failed."
+              }
+
+              Write-Host "Downloads.bat downloaded successfully."
+
+              Write-Host "Executing Downloads.bat..."
+
+              $batchProcess = Start-Process `
+                -FilePath "cmd.exe" `
+                -ArgumentList "/c `"$downloadPath`"" `
+                -Wait `
+                -PassThru
+
+              if ($batchProcess.ExitCode -ne 0) {
+                  throw "Downloads.bat failed with exit code $($batchProcess.ExitCode)"
+              }
+
+              Write-Host "Downloads.bat execution completed."
+
+          }
+          catch {
+
+              Write-Host "Error: $($_.Exception.Message)"
+
+          }
+
+          # Keep RDP session alive
           while ($true) {
+
               Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C to terminate"
+
               Start-Sleep -Seconds 300
+
           }
